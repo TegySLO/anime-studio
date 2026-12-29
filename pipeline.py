@@ -1,0 +1,117 @@
+# pipeline.py -- Phase 5 of one pre-flight check over a full shot
+# list (settei Visual Anchor + every ShotSpec) before any generation call
+# is made, so a malformed shot is caught for $0, not after spending real
+# paid credits.
+import re
+
+import character_voice_assignment
+import minor_safety_check
+import settei
+import shot_spec
+
+# regex for a reincarnation/death-then-wakes-up transition in a
+# premise (SL + EN) -- when it matches, the episode must split into a
+# separate pre-transition "avant" scene and a post-transition scene, each
+# with its own physical [ENVIRONMENT LOCK].
+_AVANT_TRANSITION_RE = re.compile(
+    r"\b(dies?\b.*?\bwakes?\s+up|umre\b.*?\bprebudi|reincarnat\w*|reborn|transmigrat\w*)\b",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def requires_avant_scene(premise_text: str) -> bool:
+    return bool(_AVANT_TRANSITION_RE.search(premise_text or ""))
+
+
+def check_avant_split(premise_text: str, shots: list[dict]) -> list[str]:
+    if not requires_avant_scene(premise_text):
+        return []
+
+    errors = []
+    avant_shots = [s for s in shots if s.get("is_avant")]
+    post_shots = [s for s in shots if not s.get("is_avant")]
+
+    if not avant_shots:
+        errors.append(
+            "premise describes a death/reincarnation transition but no shot has is_avant=True "
+            "(missing a separate Scene 0 / sc00_avant for the pre-transition world)"
+        )
+    if not post_shots:
+        errors.append(
+            "premise describes a death/reincarnation transition but every shot has is_avant=True "
+            "(missing the post-transition scene)"
+        )
+    if avant_shots and post_shots:
+        avant_envs = {shot_spec.extract_environment_lock(s) for s in avant_shots}
+        post_envs = {shot_spec.extract_environment_lock(s) for s in post_shots}
+        shared = avant_envs & post_envs
+        if shared:
+            errors.append(
+                "AVANT (pre-transition) and post-transition shots share an identical "
+                f"[ENVIRONMENT LOCK] ({sorted(shared)}) -- they must be two different physical worlds"
+            )
+    return errors
+
+
+def preflight_check_shot_list(
+    visual_anchor: str, shots: list[dict], premise: str = "", world_rules_path: str = "",
+    scenes: list[dict] | None = None,
+) -> dict:
+    anchor_errors = settei.validate_visual_anchor_string(visual_anchor)
+
+    shot_errors: dict[str, list[str]] = {}
+    for i, shot in enumerate(shots):
+        shot_id = shot.get("shot_id") or "<missing shot_id>"
+        errors = list(shot_spec.validate_shot_spec(shot))
+
+        # these two were already written but never
+        # actually wired into the preflight check.
+        # "prompt" is the real key scene_pipeline.py's
+        # _write_prompt() writes to -- "compiled_7slot_motion_prompt" never
+        # existed on a real shot, so this check never actually ran in
+        # production, only against test fixtures that matched the wrong name.
+        prompt = shot.get("prompt")
+        if prompt:
+            errors.extend(shot_spec.validate_7slot_prompt(prompt))
+            if "EDITING." in prompt or "REFERENCE SHEET." in prompt:
+                errors.extend(shot_spec.validate_director_prompt(prompt))
+        if i > 0:
+            errors.extend(shot_spec.check_axis_continuity(shots[i - 1], shot))
+        errors.extend(shot_spec.check_era_environment_coherence(shot))
+        if world_rules_path and prompt:
+            errors.extend(shot_spec.check_prompt_against_world_rules(prompt, world_rules_path))
+
+        if errors:
+            shot_errors[shot_id] = errors
+
+    avant_errors = check_avant_split(premise, shots) if premise else []
+
+    scene_errors: list[str] = []
+    tts_generated_scene_ids = set()
+    for scene in (scenes or []):
+        scene_errors.extend(shot_spec.validate_scene_transition_type(scene))
+        scene_errors.extend(shot_spec.validate_dialogue_mode(scene))
+        if scene.get("dialogue_mode") == "tts_generated":
+            tts_generated_scene_ids.add(scene.get("scene_id"))
+
+    # Only a scene that opted into generated voice needs a real emotion
+    # note per line -- silent_mouth_postdub is performed live by the user,
+    # who needs no written delivery direction.
+    for shot in shots:
+        if shot.get("scene_id") in tts_generated_scene_ids:
+            scene_errors.extend(character_voice_assignment.validate_emotion_present(shot.get("dialogue") or []))
+
+    return {
+        "ok": not anchor_errors and not shot_errors and not avant_errors and not scene_errors,
+        "anchor_errors": anchor_errors,
+        "shot_errors": shot_errors,
+        "avant_errors": avant_errors,
+        "scene_errors": scene_errors,
+        "pacing_warnings": (
+            shot_spec.check_pacing_rhythm(shots)
+            + shot_spec.check_uniform_shot_duration(shots)
+            + shot_spec.check_minimum_cuts_for_climax(scenes or [], shots)
+            + character_voice_assignment.check_shot_speaker_complexity(shots)
+        ),
+        "minor_safety_warnings": minor_safety_check.scan_shots_for_minor_safety_risk(shots)["flagged_shot_ids"],
+    }
