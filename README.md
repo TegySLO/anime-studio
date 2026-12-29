@@ -70,4 +70,4 @@ Not affiliated with Meta, Muse, OpenAI or Higgsfield.
 
 ## Licence
 
-Copyright (c) 2026 Axonris. A licence has not been chosen yet. You are welcome to read it and use it to make your own videos; please ask before you republish or sell the code.
+[MIT](LICENSE)
